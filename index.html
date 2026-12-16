@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#030711">
+<meta name="description" content="一个可以拖动旋转的地球。">
+<title>Spinning Globe · 旋转地球</title>
+<style>
+:root{
+  --bg:#030711;--ink:#eaf1ff;--muted:#7183a6;--faint:#3d4c6b;
+  --line:rgba(126,160,220,.18);--accent:#8ab4ff;
+  --mono:ui-monospace,"SFMono-Regular","DM Mono",Menlo,Consolas,monospace;
+  --sans:"Space Grotesk","Avenir Next","Helvetica Neue","PingFang SC","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);overflow:hidden;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.wrap{position:relative;width:100%;height:100dvh;min-height:420px;display:flex;flex-direction:column;padding:clamp(14px,2.4vw,28px)}
+.topline,.bottomline{
+  flex:0 0 auto;display:flex;justify-content:space-between;align-items:center;gap:12px;
+  font-family:var(--mono);font-size:11px;letter-spacing:.16em;color:var(--muted);text-transform:uppercase;
+}
+.topline{padding-bottom:12px;border-bottom:1px solid var(--line)}
+.bottomline{padding-top:12px;border-top:1px solid var(--line);margin-top:12px;flex-wrap:wrap}
+.readout{color:var(--faint);font-family:var(--mono);font-size:10px;letter-spacing:.1em}
+.controls{display:flex;gap:8px;flex-wrap:wrap}
+.ctrl{
+  font-family:var(--mono);font-size:10px;letter-spacing:.12em;color:var(--muted);
+  border:1px solid var(--line);border-radius:999px;padding:7px 14px;
+}
+.ctrl:hover,.ctrl:focus-visible{color:var(--accent);border-color:var(--accent);outline:none}
+.ctrl[aria-pressed="true"]{color:var(--accent);border-color:rgba(138,180,255,.5);background:rgba(138,180,255,.1)}
+
+.stage{position:relative;flex:1 1 auto;min-height:0;display:grid;place-items:center;touch-action:none;cursor:grab}
+.stage.is-dragging{cursor:grabbing}
+#sky{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#globe{
+  position:relative;display:block;border-radius:50%;
+  filter:drop-shadow(0 0 46px rgba(90,145,255,.28));
+}
+#globeFallback{position:relative;display:none;border-radius:50%}
+.hint{
+  position:absolute;left:50%;bottom:5%;transform:translateX(-50%);text-align:center;
+  font-family:var(--mono);font-size:10px;letter-spacing:.2em;color:var(--faint);
+  pointer-events:none;white-space:nowrap;
+}
+.hint b{display:block;color:var(--muted);font-weight:400;margin-bottom:6px;font-size:11px;letter-spacing:.24em}
+.loading{
+  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  font-family:var(--mono);font-size:11px;letter-spacing:.24em;color:var(--muted);
+}
+@media (max-width:720px){
+  .topline,.bottomline{font-size:9px;letter-spacing:.1em}
+  .bottomline{justify-content:center}
+  .readout{display:none}
+  .ctrl{font-size:9px;padding:6px 10px}
+  .hint{font-size:9px;bottom:3%}
+}
+@media (prefers-reduced-motion:reduce){*{animation-duration:.01ms !important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topline">
+    <span>A LITTLE UNIVERSE</span>
+    <span>FIG. 001&nbsp; / &nbsp;THE GLOBE</span>
+  </header>
+
+  <main class="stage" id="stage" aria-label="可以拖动旋转的地球">
+    <canvas id="sky" aria-hidden="true"></canvas>
+    <canvas id="globe" aria-label="用鼠标或手指拖动来旋转地球，也可以用方向键"></canvas>
+    <canvas id="globeFallback" aria-hidden="true"></canvas>
+    <div class="loading" id="loading">LOADING THE WORLD…</div>
+    <div class="hint"><b>DRAG TO SPIN THE WORLD</b>拖动旋转 · 方向键也可以</div>
+  </main>
+
+  <footer class="bottomline">
+    <span class="readout" id="readout">LON 000.0° &nbsp; TILT 18.0°</span>
+    <div class="controls">
+      <button class="ctrl" id="autoBtn" type="button" aria-pressed="true">AUTO SPIN · ON</button>
+      <button class="ctrl" id="lightBtn" type="button" aria-pressed="false">LIGHT · DAY</button>
+      <button class="ctrl" id="resetBtn" type="button">↺ &nbsp; RESET</button>
+    </div>
+    <span>CHAPTER 02&nbsp; / &nbsp;THE WORLD</span>
+  </footer>
+</div>
+
+<script>
+/* ============================================================
+   一个可以拖动旋转的地球
+   原理：屏幕上每个像素都反算成球面上的「经纬度」，再去等距柱状
+   投影贴图上取颜色，最后由着色器叠加光照、云层、夜景与大气辉光。
+   拖动只改变两个数字：经度 lon 与倾角 tilt。
+   ============================================================ */
+
+const $ = id => document.getElementById(id);
+const stage = $("stage"), globe = $("globe"), sky = $("sky");
+const DEG = Math.PI / 180;
+
+/* ① 四张贴图：白天、夜间灯光、云层、陆地遮罩（等距柱状投影，1024×512） */
+const TEXTURES = {
+  day:    "assets/earth-day.jpg",
+  night:  "assets/earth-night.jpg",
+  clouds: "assets/earth-clouds.jpg",
+  land:   "assets/earth-land.jpg"
+};
+
+/* ② 状态：整个交互只围绕这几个数 */
+const state = {
+  lon: 150,          // 经度（度），决定地球转到哪一面
+  tilt: 18,          // 倾角（度），决定看地球的俯仰
+  dragV: 0,          // 松手后的惯性（度/秒）
+  autoSpin: true,    // 是否自动慢慢转
+  night: false,      // 昼夜光照
+  lastDrag: -1e9     // 上次拖动时间，用于「停手一会儿再恢复自转」
+};
+const AUTO_SPEED = 6;      // 自动旋转速度（度/秒）
+const DRAG_K = 0.35;       // 每像素对应多少度
+const TILT_K = 0.25;
+
+/* ============================================================
+   ③ 片元着色器：把二维画面还原成一个球
+   ------------------------------------------------------------
+   p   = 当前像素相对球心的坐标（-1.34 ~ 1.34）
+   r   = 到球心的距离，r>1 的是球外（只画大气）
+   q   = 球面上的点，z = sqrt(1 - q·q) 得到朝向观察者的深度
+   lat/lon = 由 q 反算纬度、经度；lon 加上 uRot 就是「转到哪一面」
+   uv  = 贴图坐标，去白天纹理取颜色
+   之后叠加：云层、昼夜光照、海面高光、城市夜灯、边缘蓝晕、大气
+   ============================================================ */
+const FRAG = `#version 300 es
+precision highp float;
+in vec2 vUv; out vec4 o;
+uniform sampler2D uDay, uNight, uClouds, uLand;
+uniform float uRot, uTilt, uCloud, uGlow, uBright;
+uniform vec3 uLight;
+const float PI = 3.14159265;
+const float PAD = 1.34;
+vec4 atmos(float r, vec2 p){
+  float d = max(r - 1.0, 0.0);
+  float g = pow(clamp(1.0 - d / 0.3, 0.0, 1.0), 2.2) * 0.62 + exp(-d * 30.0) * 0.35;
+  float lit = clamp(dot(normalize(vec3(p, 0.25)), normalize(uLight)) * 0.55 + 0.62, 0.2, 1.0);
+  vec3 col = mix(vec3(0.43, 0.63, 1.0), vec3(0.78, 0.87, 1.0), exp(-d * 16.0));
+  float a = g * lit * uGlow;
+  return vec4(col * a, a);
+}
+void main(){
+  vec2 p = (vUv * 2.0 - 1.0) * PAD;
+  p.y = -p.y;
+  float r = length(p);
+  vec4 at = atmos(r, p);
+  float aa = clamp((1.0 - r) / max(fwidth(r), 1e-4) + 0.5, 0.0, 1.0);
+  if(aa <= 0.0){ o = at; return; }
+  vec2 q = p / max(r, 1.0);
+  float z = sqrt(max(1.0 - dot(q, q), 0.0));
+  float ct = cos(uTilt), st = sin(uTilt);
+  float y2 = q.y * ct - z * st, z2 = q.y * st + z * ct;
+  float lat = asin(clamp(-y2, -1.0, 1.0));
+  float lon = atan(q.x, z2) + uRot;
+  vec2 uv = vec2(fract((lon + PI) / (2.0 * PI)), 0.5 - lat / PI);
+  vec2 dx = dFdx(uv), dy = dFdy(uv);
+  if(abs(dx.x) > 0.5) dx.x -= sign(dx.x);
+  if(abs(dy.x) > 0.5) dy.x -= sign(dy.x);
+  vec3 day = textureGrad(uDay, uv, dx, dy).rgb;
+  float land = textureGrad(uLand, uv, dx, dy).r;
+  float night = textureGrad(uNight, uv, dx, dy).r;
+  float cl = textureGrad(uClouds, vec2(fract(uv.x + uCloud), uv.y), dx, dy).r;
+  vec3 N = vec3(q, z);
+  vec3 L = normalize(uLight);
+  float nd = dot(N, L);
+  float dk = clamp(nd * 1.05 + 0.6, 0.0, 1.0);
+  vec3 col = day * (0.16 + 0.9 * dk);
+  col += vec3(0.925, 0.94, 0.965) * cl * 0.72 * dk + vec3(0.12, 0.14, 0.22) * cl * 0.2 * (1.0 - dk);
+  vec3 H = normalize(L + vec3(0.0, 0.0, 1.0));
+  col += (1.0 - land) * pow(max(dot(N, H), 0.0), 60.0) * vec3(0.63, 0.7, 0.82) * 0.4;
+  col += clamp(-nd * 2.2, 0.0, 1.0) * night * vec3(1.0, 0.78, 0.47) * 0.95 * (1.0 - cl * 0.7);
+  float rim = pow(1.0 - z, 3.0);
+  col = col * (1.0 - rim * 0.45) + vec3(0.43, 0.63, 0.98) * rim * 0.5 * clamp(dk + 0.2, 0.0, 1.0);
+  col = col * vec3(1.04, 1.0, 0.94) + vec3(0.024, 0.016, 0.0);
+  col = mix(col, vec3(1.0, 0.97, 0.92), uBright);
+  o = vec4(col, 1.0) * aa + at * (1.0 - aa);
+}`;
+const VERT = `#version 300 es
+in vec2 aPos; out vec2 vUv;
+void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }`;
+
+/* ④ 初始化 WebGL：编译着色器、上传 4 张贴图、返回一个 draw() */
+function initGL(imgs){
+  const g = globe.getContext("webgl2", {alpha:true, premultipliedAlpha:true, antialias:false});
+  if(!g) return null;
+  const compile = (type, src) => {
+    const s = g.createShader(type);
+    g.shaderSource(s, src); g.compileShader(s);
+    if(!g.getShaderParameter(s, g.COMPILE_STATUS)) throw new Error(g.getShaderInfoLog(s));
+    return s;
+  };
+  const prog = g.createProgram();
+  g.attachShader(prog, compile(g.VERTEX_SHADER, VERT));
+  g.attachShader(prog, compile(g.FRAGMENT_SHADER, FRAG));
+  g.linkProgram(prog);
+  if(!g.getProgramParameter(prog, g.LINK_STATUS)) throw new Error(g.getProgramInfoLog(prog));
+  g.useProgram(prog);
+
+  const buf = g.createBuffer();
+  g.bindBuffer(g.ARRAY_BUFFER, buf);
+  g.bufferData(g.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), g.STATIC_DRAW);
+  const loc = g.getAttribLocation(prog, "aPos");
+  g.enableVertexAttribArray(loc);
+  g.vertexAttribPointer(loc, 2, g.FLOAT, false, 0, 0);
+
+  const tex = (key, unit, name) => {
+    const t = g.createTexture();
+    g.activeTexture(g.TEXTURE0 + unit);
+    g.bindTexture(g.TEXTURE_2D, t);
+    g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, imgs[key]);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_S, g.REPEAT);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_WRAP_T, g.CLAMP_TO_EDGE);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MAG_FILTER, g.LINEAR);
+    g.generateMipmap(g.TEXTURE_2D);
+    g.texParameteri(g.TEXTURE_2D, g.TEXTURE_MIN_FILTER, g.LINEAR_MIPMAP_LINEAR);
+    g.uniform1i(g.getUniformLocation(prog, name), unit);
+  };
+  tex("day", 0, "uDay"); tex("night", 1, "uNight");
+  tex("clouds", 2, "uClouds"); tex("land", 3, "uLand");
+
+  const U = {};
+  for(const n of ["uRot","uTilt","uCloud","uGlow","uBright","uLight"]) U[n] = g.getUniformLocation(prog, n);
+  return {
+    draw(rot, tilt, cloud, glow, bright, light){
+      g.viewport(0, 0, globe.width, globe.height);
+      g.clearColor(0,0,0,0); g.clear(g.COLOR_BUFFER_BIT);
+      g.uniform1f(U.uRot, rot * DEG);
+      g.uniform1f(U.uTilt, tilt * DEG);
+      g.uniform1f(U.uCloud, cloud);
+      g.uniform1f(U.uGlow, glow);
+      g.uniform1f(U.uBright, bright);
+      g.uniform3f(U.uLight, ...light);
+      g.drawArrays(g.TRIANGLE_STRIP, 0, 4);
+    }
+  };
+}
+
+/* ⑤ 不支持 WebGL2 时的简化回退：Canvas 2D 画一个带经纬网的球 */
+function initFallback(){
+  const c = $("globeFallback");
+  globe.style.display = "none";
+  c.style.display = "block";
+  const ctx = c.getContext("2d");
+  return {
+    draw(rot, tilt){
+      const d = Math.round(Math.min(stage.clientWidth, stage.clientHeight) * 0.72);
+      if(c.width !== d){ c.width = c.height = d; c.style.width = c.style.height = d + "px"; }
+      const R = d / 2, x = R, y = R;
+      ctx.clearRect(0,0,d,d);
+      const grad = ctx.createRadialGradient(x - R*.3, y - R*.35, R*.1, x, y, R);
+      grad.addColorStop(0, "#5c93d8"); grad.addColorStop(.6, "#1c4a86"); grad.addColorStop(1, "#061126");
+      ctx.beginPath(); ctx.arc(x,y,R,0,Math.PI*2); ctx.fillStyle = grad; ctx.fill();
+      ctx.save(); ctx.beginPath(); ctx.arc(x,y,R,0,Math.PI*2); ctx.clip();
+      ctx.strokeStyle = "rgba(190,220,255,.26)"; ctx.lineWidth = 1;
+      for(let i=-4;i<=4;i++){
+        ctx.beginPath(); ctx.ellipse(x, y + i*R/5, R, R/5*Math.cos(tilt*DEG), 0, 0, Math.PI*2); ctx.stroke();
+      }
+      for(let i=0;i<12;i++){
+        const a = (i/12 + rot/360) * Math.PI * 2;
+        ctx.beginPath(); ctx.ellipse(x, y, Math.abs(Math.cos(a))*R, R, 0, 0, Math.PI*2); ctx.stroke();
+      }
+      ctx.restore();
+    }
+  };
+}
+
+/* ⑥ 星空背景（Canvas 2D，纯装饰） */
+function initSky(){
+  const ctx = sky.getContext("2d");
+  let W = 0, H = 0, stars = [];
+  function resize(){
+    const r = stage.getBoundingClientRect(), dpr = Math.min(devicePixelRatio||1, 2);
+    W = r.width; H = r.height;
+    sky.width = W*dpr; sky.height = H*dpr;
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    stars = Array.from({length: Math.round(W*H/6000)}, () => ({
+      x:Math.random()*W, y:Math.random()*H, r:Math.random()*1.1+.25,
+      a:Math.random()*.5+.12, p:Math.random()*Math.PI*2, s:Math.random()*.01+.003
+    }));
+  }
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+    stars.forEach(st => {
+      st.p += st.s;
+      ctx.beginPath();
+      ctx.fillStyle = "rgba(190,214,255," + (st.a*(.6+.4*Math.sin(st.p))).toFixed(3) + ")";
+      ctx.arc(st.x, st.y, st.r, 0, Math.PI*2); ctx.fill();
+    });
+    requestAnimationFrame(draw);
+  }
+  resize(); draw();
+  window.addEventListener("resize", () => { resize(); sizeGlobe(); });
+}
+
+/* ⑦ 画布尺寸：按舞台短边决定地球直径 */
+function sizeGlobe(){
+  const d = Math.round(Math.min(stage.clientWidth, stage.clientHeight) * 0.72);
+  const dpr = Math.min(devicePixelRatio||1, 2);
+  const px = Math.min(2048, Math.round(d*dpr));
+  if(globe.width !== px){ globe.width = globe.height = px; }
+  globe.style.width = globe.style.height = d + "px";
+}
+
+/* ⑧ 输入：拖动 → 改经度与倾角 → 松手留下惯性 */
+let drag = null;
+stage.addEventListener("pointerdown", e => {
+  if(e.target.closest("button")) return;
+  drag = {id:e.pointerId, x:e.clientX, y:e.clientY, t:performance.now()};
+  stage.classList.add("is-dragging");
+  stage.setPointerCapture(e.pointerId);
+  state.dragV = 0;
+  state.lastDrag = performance.now();
+});
+stage.addEventListener("pointermove", e => {
+  if(!drag || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  const now = performance.now(), dt = Math.max(8, now - drag.t)/1000;
+  drag.x = e.clientX; drag.y = e.clientY; drag.t = now;
+  state.lon -= dx * DRAG_K;
+  state.tilt = Math.max(-30, Math.min(50, state.tilt + dy*TILT_K));
+  state.dragV = (-dx * DRAG_K) / dt;      // 记录甩动速度，松手后继续转一会儿
+  state.lastDrag = now;
+});
+function endDrag(e){
+  if(!drag || e.pointerId !== drag.id) return;
+  drag = null;
+  stage.classList.remove("is-dragging");
+  state.lastDrag = performance.now();
+}
+stage.addEventListener("pointerup", endDrag);
+stage.addEventListener("pointercancel", endDrag);
+document.addEventListener("keydown", e => {
+  const k = e.key;
+  if(k === "ArrowLeft")  { state.lon += 8; e.preventDefault(); }
+  if(k === "ArrowRight") { state.lon -= 8; e.preventDefault(); }
+  if(k === "ArrowUp")    { state.tilt = Math.max(-30, state.tilt - 4); e.preventDefault(); }
+  if(k === "ArrowDown")  { state.tilt = Math.min(50, state.tilt + 4); e.preventDefault(); }
+  if(k === " "){ toggleAuto(); e.preventDefault(); }
+});
+
+/* ⑨ 控件 */
+const autoBtn = $("autoBtn"), lightBtn = $("lightBtn");
+function toggleAuto(){
+  state.autoSpin = !state.autoSpin;
+  autoBtn.textContent = "AUTO SPIN · " + (state.autoSpin ? "ON" : "OFF");
+  autoBtn.setAttribute("aria-pressed", String(state.autoSpin));
+}
+autoBtn.addEventListener("click", toggleAuto);
+lightBtn.addEventListener("click", () => {
+  state.night = !state.night;
+  lightBtn.textContent = "LIGHT · " + (state.night ? "NIGHT" : "DAY");
+  lightBtn.setAttribute("aria-pressed", String(state.night));
+});
+$("resetBtn").addEventListener("click", () => {
+  state.lon = 150; state.tilt = 18; state.dragV = 0; state.lastDrag = -1e9;
+});
+
+/* ⑩ 主循环：自动旋转 + 惯性衰减 + 绘制 */
+const LIGHT_DAY = [-0.35, -0.35, 0.87];
+const LIGHT_NIGHT = [0.85, 0.18, 0.48];
+let last = performance.now(), cloud = 0;
+function frame(now){
+  const dt = Math.max(0, Math.min(0.05, (now - last)/1000));  // 防止帧时间戳倒退导致负时间差
+  last = now;
+  if(!drag){
+    state.lon += state.dragV * dt;
+    state.dragV *= Math.pow(0.93, dt*60);            // 惯性逐渐衰减
+    if(Math.abs(state.dragV) < 0.15) state.dragV = 0;
+    if(state.autoSpin && now - state.lastDrag > 1400) state.lon += AUTO_SPEED * dt;
+  }
+  cloud = (cloud + dt*0.0035) % 1;
+  const glow = state.night ? 0.85 : 1;
+  const bright = state.night ? 0 : 0.06;
+  renderer.draw(state.lon, state.tilt, cloud, glow, bright,
+                state.night ? LIGHT_NIGHT : LIGHT_DAY);
+  const lon = ((state.lon % 360) + 360) % 360;
+  $("readout").textContent = "LON " + lon.toFixed(1).padStart(5,"0") + "°   TILT " + state.tilt.toFixed(1) + "°";
+  requestAnimationFrame(frame);
+}
+
+/* ⑪ 启动：先等贴图加载，再初始化 */
+function loadImage(src){
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("贴图加载失败：" + src));
+    img.src = src;
+  });
+}
+let renderer = null;
+Promise.all(Object.entries(TEXTURES).map(async ([k,src]) => [k, await loadImage(src)]))
+  .then(list => {
+    const imgs = Object.fromEntries(list);
+    sizeGlobe(); initSky();
+    try { renderer = initGL(imgs); }
+    catch(err){ console.warn("WebGL 初始化失败，改用 2D 回退：", err); }
+    if(!renderer) renderer = initFallback();
+    $("loading").hidden = true;
+    requestAnimationFrame(frame);
+    console.log("[旋转地球] 已就绪。拖动改 state.lon / state.tilt，着色器负责把画面还原成球。");
+  })
+  .catch(err => {
+    $("loading").textContent = "贴图加载失败，请检查 assets 目录";
+    console.error(err);
+  });
+</script>
+</body>
+</html>
